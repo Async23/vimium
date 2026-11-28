@@ -10,6 +10,11 @@ let activatedElement = null;
 const getScrollingElement = () =>
   getSpecialScrollingElement() || document.scrollingElement || document.body;
 
+const nativeSmoothScrollHostPattern = /(^|\.)pinterest\.(?:com|[a-z]{2}|(?:co|com)\.[a-z]{2})$/i;
+
+const usesNativeSmoothScroll = () =>
+  Boolean(Settings.get("smoothScroll") && Scroller.isNativeSmoothScrollHost());
+
 // Return 0, -1 or 1: the sign of the argument.
 // NOTE(smblott; 2014/12/17) We would like to use Math.sign(). However, according to this site
 // (https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/sign)
@@ -93,6 +98,13 @@ const shouldScroll = function (element, direction) {
   return true;
 };
 
+const getMaxScrollOffset = function (element, direction) {
+  const viewSize = (element === getScrollingElement())
+    ? (direction === "x" ? globalThis.innerWidth : globalThis.innerHeight)
+    : element[scrollProperties[direction].viewSize];
+  return Math.max(0, element[scrollProperties[direction].max] - viewSize);
+};
+
 // Test whether element does actually scroll in the direction required when asked to do so. Due to
 // chrome bug 110149, scrollHeight and clientHeight cannot be used to reliably determine whether an
 // element will scroll. Instead, we scroll the element by 1 or -1 and see if it moved (then put it
@@ -106,8 +118,11 @@ const doesScroll = function (element, direction, amount, factor) {
   // In the former case, we're definitely scrolling forwards, so any positive value will do for
   // delta. In the latter, we're definitely scrolling backwards, so a delta of -1 will do. For
   // absolute scrolls, factor is always 1.
-  let delta = (factor * getDimension(element, direction, amount)) || -1;
-  delta = getSign(delta); // 1 or -1
+  const signedAmount = (factor * getDimension(element, direction, amount)) || -1;
+  if (NativeSmoothScroller.canContinueOn(element, direction, signedAmount)) {
+    return true;
+  }
+  const delta = getSign(signedAmount); // 1 or -1
   return performScroll(element, direction, delta) && performScroll(element, direction, -delta);
 };
 
@@ -173,6 +188,126 @@ const checkVisibility = function (element) {
   }
 };
 
+// Compositor-driven smooth scrolling for hosts whose main-thread scroll handlers block rAF.
+// Tracks an in-flight target coordinate so rapid discrete taps accumulate instead of losing the
+// remaining scroll distance, while held auto-repeat scrolls stop immediately on keyup.
+const NativeSmoothScroller = {
+  ACTIVE_WINDOW_MS: 450,
+  active: null,
+  brakeToken: 0,
+
+  reset() {
+    this.active = null;
+    this.brakeToken += 1;
+  },
+
+  isActiveFor(element, direction, now = performance.now()) {
+    if (!this.active || this.active.element !== element || this.active.direction !== direction) {
+      return false;
+    }
+    if ((now - this.active.lastIssuedAt) >= this.ACTIVE_WINDOW_MS) {
+      return false;
+    }
+    const currentPos = element[scrollProperties[direction].axisName];
+    if (Math.abs(this.active.targetPos - currentPos) <= 1) {
+      return false;
+    }
+    const minPos = Math.min(this.active.startPos, this.active.targetPos) - 2;
+    const maxPos = Math.max(this.active.startPos, this.active.targetPos) + 2;
+    return currentPos >= minPos && currentPos <= maxPos;
+  },
+
+  canContinueOn(element, direction, signedAmount) {
+    if (!usesNativeSmoothScroll() || !this.isActiveFor(element, direction)) {
+      return false;
+    }
+    const currentPos = element[scrollProperties[direction].axisName];
+    const sign = getSign(signedAmount);
+    if (sign > 0) return currentPos < getMaxScrollOffset(element, direction);
+    if (sign < 0) return currentPos > 0;
+    return false;
+  },
+
+  scroll(element, direction, amount, continuous, keyContext = {}) {
+    if (typeof element.scrollTo !== "function") {
+      return false;
+    }
+    const sign = getSign(amount);
+    if (!sign) {
+      return true;
+    }
+    const axisName = scrollProperties[direction].axisName;
+    const prop = direction === "x" ? "left" : "top";
+    const now = performance.now();
+    const currentPos = element[axisName];
+    const maxScroll = getMaxScrollOffset(element, direction);
+    const isRepeat = Boolean(continuous && keyContext.isRepeat);
+    const hasActive = this.isActiveFor(element, direction, now);
+    const basePos = (hasActive && getSign(this.active.targetPos - currentPos) === sign)
+      ? this.active.targetPos
+      : currentPos;
+
+    let nextTarget = basePos + amount;
+    if (isRepeat) {
+      const maxLead = Math.max(Math.abs(amount) * (Math.abs(amount) >= 200 ? 1.5 : 3), 180);
+      if (Math.abs(nextTarget - currentPos) > maxLead) {
+        nextTarget = currentPos + sign * maxLead;
+      }
+    }
+    nextTarget = Math.max(0, Math.min(maxScroll, nextTarget));
+
+    if ((Math.abs(nextTarget - currentPos) <= 0.5) && !hasActive) {
+      checkVisibility(element);
+      return true;
+    }
+
+    const keyCode = continuous ? (keyContext.keyCode ?? null) : null;
+    const didRepeat = (hasActive && keyCode != null && this.active.keyCode === keyCode)
+      ? (this.active.didRepeat || isRepeat)
+      : isRepeat;
+
+    this.brakeToken += 1;
+    this.active = {
+      element,
+      direction,
+      startPos: currentPos,
+      targetPos: nextTarget,
+      lastIssuedAt: now,
+      didRepeat,
+      keyCode,
+    };
+    element.scrollTo({ [prop]: nextTarget, behavior: "smooth" });
+    checkVisibility(element);
+    return true;
+  },
+
+  stopIfRepeating(keyCode = null) {
+    if (!this.active || !this.active.didRepeat) {
+      return;
+    }
+    if ((keyCode != null) && (this.active.keyCode != null) && (this.active.keyCode !== keyCode)) {
+      return;
+    }
+    const { element, direction } = this.active;
+    this.active = null;
+    const axisName = scrollProperties[direction].axisName;
+    const prop = direction === "x" ? "left" : "top";
+    const stopPos = element[axisName];
+    const token = ++this.brakeToken;
+    element.scrollTo({ [prop]: stopPos, behavior: "instant" });
+    checkVisibility(element);
+    // Compositor-driven smooth scroll can stay one commit ahead of main-thread scrollTop; confirm
+    // the halt on the next animation frame unless a new scroll or reset supersedes this token.
+    requestAnimationFrame(() => {
+      if (this.brakeToken !== token || this.active) {
+        return;
+      }
+      element.scrollTo({ [prop]: stopPos, behavior: "instant" });
+      checkVisibility(element);
+    });
+  },
+};
+
 // How scrolling is handled by CoreScroller.
 //   - For jump scrolling, the entire scroll happens immediately.
 //   - For smooth scrolling with distinct key presses, a separate animator is initiated for each key
@@ -209,6 +344,7 @@ const CoreScroller = {
       keyup: (event) => {
         return handlerStack.alwaysContinueBubbling(() => {
           if (event.code === this.keyDownKey) {
+            NativeSmoothScroller.stopIfRepeating(event.code);
             this.keyDownKey = null;
             this.time += 1;
           }
@@ -216,7 +352,10 @@ const CoreScroller = {
       },
       blur: (event) => {
         return handlerStack.alwaysContinueBubbling(() => {
-          if (event.target === window) this.time += 1;
+          if (event.target === window) {
+            NativeSmoothScroller.stopIfRepeating(null);
+            this.time += 1;
+          }
         });
       },
     });
@@ -224,7 +363,8 @@ const CoreScroller = {
 
   // Return true if CoreScroller would not initiate a new scroll right now.
   wouldNotInitiateScroll() {
-    return this.lastEvent && this.lastEvent.repeat && Settings.get("smoothScroll");
+    return this.lastEvent && this.lastEvent.repeat && Settings.get("smoothScroll") &&
+      !usesNativeSmoothScroll();
   },
 
   // Calibration fudge factors for continuous scrolling. The calibration value starts at 1.0. We
@@ -251,6 +391,18 @@ const CoreScroller = {
       performScroll(element, direction, amount);
       checkVisibility(element);
       return;
+    }
+
+    if (usesNativeSmoothScroll()) {
+      const isRepeat = (this.keyDownKey != null) && Boolean(this.lastEvent?.repeat);
+      if (
+        NativeSmoothScroller.scroll(element, direction, amount, continuous, {
+          isRepeat,
+          keyCode: this.keyDownKey,
+        })
+      ) {
+        return;
+      }
     }
 
     // We don't activate new animators on keyboard repeats; rather, the most-recently activated
@@ -352,8 +504,13 @@ const Scroller = {
     this.reset();
   },
 
+  isNativeSmoothScrollHost(hostname = globalThis.location?.hostname || "") {
+    return nativeSmoothScrollHostPattern.test(hostname);
+  },
+
   reset() {
     activatedElement = null;
+    NativeSmoothScroller.reset();
   },
 
   // scroll the active element in :direction by :amount * :factor.
