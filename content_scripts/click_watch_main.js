@@ -15,6 +15,7 @@
   const remove = prototype.removeEventListener;
   const stopImmediate = Event.prototype.stopImmediatePropagation;
   const hasAttr = Element.prototype.hasAttribute;
+  const getAttr = Element.prototype.getAttribute;
   const toggleAttr = Element.prototype.toggleAttribute;
   const docQueryAll = Document.prototype.querySelectorAll;
   const shadowQueryAll = ShadowRoot.prototype.querySelectorAll;
@@ -35,10 +36,19 @@
     const isReactKey = (key) =>
       key.startsWith("__reactProps$") || key.startsWith("__reactEventHandlers$");
 
-    const classifyReactProps = (props) => {
+    const classifyReactProps = (props, element) => {
       if (!props || typeof props !== "object") return null;
       if (props.disabled === true) return "disabled";
       if (typeof props.onClick === "function") return "click";
+      if (
+        typeof props.onFocus === "function" ||
+        typeof props.onPointerDown === "function" ||
+        typeof props.onMouseDown === "function"
+      ) {
+        if (element.localName === "button") return "click";
+        const rawTabIndex = getAttr.call(element, "tabindex");
+        if (rawTabIndex !== null && parseInt(rawTabIndex, 10) >= 0) return "click";
+      }
       return null;
     };
 
@@ -49,7 +59,7 @@
         const key = knownReactKeys[i];
         if (hasOwn.call(element, key)) {
           sawReactProps = true;
-          const res = classifyReactProps(element[key]);
+          const res = classifyReactProps(element[key], element);
           if (res === "click") return "click";
           if (res === "disabled") state = "disabled";
         }
@@ -59,7 +69,7 @@
       for (const key of ownKeys(element)) {
         if (isReactKey(key)) {
           if (!knownReactKeys.includes(key)) knownReactKeys.push(key);
-          const res = classifyReactProps(element[key]);
+          const res = classifyReactProps(element[key], element);
           if (res === "click") return "click";
           if (res === "disabled") state = "disabled";
         }

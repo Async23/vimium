@@ -142,7 +142,7 @@ const HelpDialogPage = {
     this.showAdvancedCommands(this.getShowAdvancedCommands());
 
     // "Click" the dialog element (so that it becomes scrollable).
-    DomUtils.simulateClick(this.dialogElement);
+    DomUtils.simulateClick(this.dialogElement, null, { focus: false });
   },
 
   hide() {

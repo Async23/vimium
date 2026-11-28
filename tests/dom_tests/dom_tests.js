@@ -181,6 +181,199 @@ context("False positives in link-hint", () => {
     );
     assert.equal(["card"], hints.map((hint) => hint.element.id));
   });
+
+  should(
+    "suppress decorative class-matched children inside atomic buttons while keeping btn-icon under delegates",
+    () => {
+      const container = document.getElementById("test-div");
+      container.innerHTML = [
+        '<button id="collections" class="TUXButton TUXButton--borderless ButtonSubTab" type="button" tabindex="0" style="width:96px; height:32px">',
+        '  <div class="TUXButton-content">',
+        '    <div class="TUXButton-iconContainer" style="width:16px; height:16px"></div>',
+        '    <div class="TUXButton-label">合集 4</div>',
+        "  </div>",
+        "</button>",
+        '<div data-vimium-click style="cursor:pointer; width:200px; height:60px">',
+        '  <div id="icon-only" class="btn-icon" style="width:32px; height:32px">icon</div>',
+        "</div>",
+        '<a id="nav-link" href="#nav" data-vimium-prop-click style="display:inline-block; width:120px; height:36px">',
+        '  <button class="TUXButton" role="listitem" type="button"><div class="TUXButton-label">推荐</div></button>',
+        "</a>",
+        '<a id="card-link" href="#card" style="display:inline-block; width:160px; height:60px">card',
+        '  <button id="card-act" data-vimium-prop-click type="button">more</button>',
+        "</a>",
+      ].join("");
+      const hints = LocalHints.getLocalHints(false).filter((hint) =>
+        container.contains(hint.element)
+      );
+      assert.equal(
+        ["collections", "icon-only", "nav-link", "card-link", "card-act"],
+        hints.map((hint) => hint.element.id),
+      );
+    },
+  );
+});
+
+context("Simulated click focus semantics", () => {
+  setup(() => {
+    initializeModeState();
+    document.getElementById("test-div").innerHTML = "";
+  });
+
+  teardown(() => {
+    document.getElementById("test-div").innerHTML = "";
+  });
+
+  should("focus focus-activated buttons and their descendants in platform event order", () => {
+    const container = document.getElementById("test-div");
+    container.innerHTML = [
+      '<button id="posts" type="button" tabindex="0">作品</button>',
+      '<button id="collections" type="button" tabindex="0">',
+      '  <div class="TUXButton-label">合集 4</div>',
+      "</button>",
+    ].join("");
+    const collections = document.getElementById("collections");
+    const label = collections.querySelector(".TUXButton-label");
+    const log = [];
+    let pointerInfo = null;
+    for (
+      const type of ["pointerdown", "mousedown", "focusin", "pointerup", "mouseup", "click"]
+    ) {
+      collections.addEventListener(type, (event) => {
+        log.push(type);
+        if (type === "click") {
+          pointerInfo = {
+            isPointerEvent: typeof PointerEvent !== "undefined" && event instanceof PointerEvent,
+            pointerType: event.pointerType,
+            hasCoords: event.clientX > 0 && event.clientY > 0,
+          };
+        }
+      });
+    }
+    document.getElementById("posts").focus();
+    DomUtils.simulateClick(label);
+    assert.equal(collections, document.activeElement);
+    assert.equal(["pointerdown", "mousedown", "focusin", "pointerup", "mouseup", "click"], log);
+    assert.isFalse(InsertMode.permanentInstance.isActive());
+    assert.isTrue(pointerInfo.hasCoords);
+    if (typeof PointerEvent !== "undefined") {
+      assert.isTrue(pointerInfo.isPointerEvent);
+      assert.equal("mouse", pointerInfo.pointerType);
+    }
+  });
+
+  should(
+    "preserve active focus when mousedown is prevented and skip mouse events when pointerdown is prevented",
+    () => {
+      const container = document.getElementById("test-div");
+      container.innerHTML = [
+        '<input id="editor" type="text" value="hello" />',
+        '<button id="bold-btn" type="button">B</button>',
+        '<button id="pd-btn" type="button">PD</button>',
+      ].join("");
+      const editor = document.getElementById("editor");
+      const boldBtn = document.getElementById("bold-btn");
+      const pdBtn = document.getElementById("pd-btn");
+
+      const boldLog = [];
+      boldBtn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        boldLog.push("mousedown");
+      });
+      boldBtn.addEventListener("click", () => boldLog.push("click"));
+
+      editor.focus();
+      DomUtils.simulateClick(boldBtn);
+      assert.equal(editor, document.activeElement);
+      assert.equal(["mousedown", "click"], boldLog);
+
+      const pdLog = [];
+      for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+        pdBtn.addEventListener(type, (e) => {
+          if (type === "pointerdown") e.preventDefault();
+          pdLog.push(type);
+        });
+      }
+      editor.focus();
+      DomUtils.simulateClick(pdBtn);
+      assert.equal(editor, document.activeElement);
+      assert.equal(["pointerdown", "pointerup", "click"], pdLog);
+    },
+  );
+
+  should(
+    "blur active input on non-focusable click and resolve label control before outer tabindex=-1",
+    () => {
+      const container = document.getElementById("test-div");
+      container.innerHTML = [
+        '<div id="dialog" role="dialog" tabindex="-1">',
+        '  <label id="dlg-label" for="dlg-input">Field</label>',
+        '  <input id="dlg-input" type="text" />',
+        "</div>",
+        '<input id="search" type="text" />',
+        '<div id="save-div" style="width:60px; height:24px;">Save</div>',
+      ].join("");
+      const search = document.getElementById("search");
+      const saveDiv = document.getElementById("save-div");
+      const dlgLabel = document.getElementById("dlg-label");
+      const dlgInput = document.getElementById("dlg-input");
+
+      const events = [];
+      search.addEventListener("blur", () => events.push("blur"));
+      saveDiv.addEventListener("click", () => events.push("click"));
+      search.focus();
+      DomUtils.simulateClick(saveDiv);
+      assert.equal(["blur", "click"], events);
+      assert.equal(document.body, document.activeElement);
+
+      DomUtils.simulateClick(dlgLabel);
+      assert.equal(dlgInput, document.activeElement);
+    },
+  );
+
+  should(
+    "abort remaining events if focusin detaches the target, and respect focus:false, disabled, and inert shadow hosts",
+    () => {
+      const container = document.getElementById("test-div");
+      container.innerHTML = [
+        '<button id="detach-btn" type="button">Detach</button>',
+        '<button id="keep-btn" type="button">Keep</button>',
+        '<button id="disabled-btn" type="button" disabled>Disabled</button>',
+        '<div id="inert-host" inert></div>',
+      ].join("");
+      const detachBtn = document.getElementById("detach-btn");
+      const keepBtn = document.getElementById("keep-btn");
+      const disabledBtn = document.getElementById("disabled-btn");
+      const inertHost = document.getElementById("inert-host");
+      const shadow = inertHost.attachShadow({ mode: "open" });
+      shadow.innerHTML = '<button id="sh-btn" type="button">Inert</button>';
+      const shBtn = shadow.getElementById("sh-btn");
+
+      const detachTail = [];
+      detachBtn.addEventListener("focusin", () => detachBtn.remove());
+      for (const type of ["pointerup", "mouseup", "click"]) {
+        detachBtn.addEventListener(type, () => detachTail.push(type));
+      }
+      DomUtils.simulateClick(detachBtn);
+      assert.equal([], detachTail);
+
+      document.body.focus();
+      keepBtn.blur();
+      const activeBefore = document.activeElement;
+      DomUtils.simulateClick(keepBtn, {}, { focus: false });
+      assert.equal(activeBefore, document.activeElement);
+
+      let disabledClicks = 0;
+      disabledBtn.addEventListener("click", () => disabledClicks++);
+      DomUtils.simulateClick(disabledBtn);
+      assert.equal(0, disabledClicks);
+
+      let inertClicks = 0;
+      shBtn.addEventListener("click", () => inertClicks++);
+      DomUtils.simulateClick(shBtn);
+      assert.equal(0, inertClicks);
+    },
+  );
 });
 
 context("jsaction matching", () => {

@@ -49,6 +49,9 @@ class LocalHint {
   // An element that may be clickable based on our heuristics. It's a "false positive" if one of its
   // child elements is detected as clickable.
   possibleFalsePositive;
+  isAtomicControl;
+  weakClassHint;
+  decorativeButtonInLink;
   constructor(o) {
     Object.seal(this);
     if (o) Object.assign(this, o);
@@ -780,18 +783,12 @@ class LinkHintsMode {
             globalThis.focus();
             return DomUtils.simulateSelect(clickEl);
           } else {
-            const clickActivator = (modifiers) => (link) => DomUtils.simulateClick(link, modifiers);
+            const shouldFocus = this.mode === OPEN_IN_CURRENT_TAB;
+            const clickActivator = (modifiers) => (link) =>
+              DomUtils.simulateClick(link, modifiers, { focus: shouldFocus });
             const linkActivator = this.mode.linkActivator != null
               ? this.mode.linkActivator
               : clickActivator(this.mode.clickModifiers);
-            // Note(gdh1995): Here we should allow special elements to get focus,
-            // <select>: latest Chrome refuses `mousedown` event, and we can only focus it to let
-            //     user press space to activate the popup menu
-            // <object> & <embed>: for Flash games which have their own key event handlers since we
-            //     have been able to blur them by pressing `Escape`
-            if (["input", "select", "object", "embed"].includes(clickEl.nodeName.toLowerCase())) {
-              clickEl.focus();
-            }
             HintCoordinator.lastClickedElementRef = new WeakRef(clickEl);
             return linkActivator(clickEl);
           }
@@ -1219,6 +1216,12 @@ class ScriptClickEvidence {
     return element.hasAttribute("data-vimium-prop-disabled") || this.isDisabledOrInert(element);
   }
 
+  hasDirectBinding(element) {
+    this.syncDocument(element.ownerDocument);
+    return element.hasAttribute("data-vimium-click") ||
+      element.hasAttribute("data-vimium-prop-click");
+  }
+
   classify(element) {
     const doc = element.ownerDocument;
     if (element === doc.body || element === doc.documentElement) return null;
@@ -1278,6 +1281,9 @@ const LocalHints = {
     // we guard against that.
     const tagName = element.tagName.toLowerCase?.() || "";
     let isClickable = false;
+    let isAtomicControl = false;
+    let weakClassHint = false;
+    let hasOwnInlineOrFrameworkAction = false;
     let onlyHasTabIndex = false;
     let possibleFalsePositive = false;
     const hints = [];
@@ -1332,10 +1338,14 @@ const LocalHints = {
       })();
     }
 
-    if (!isClickable) isClickable = this.checkForAngularJs(element);
+    if (!isClickable && this.checkForAngularJs(element)) {
+      isClickable = true;
+      hasOwnInlineOrFrameworkAction = true;
+    }
 
     if (element.hasAttribute("onclick")) {
       isClickable = true;
+      hasOwnInlineOrFrameworkAction = true;
     } else {
       const role = element.getAttribute("role");
       const clickableRoles = [
@@ -1347,10 +1357,13 @@ const LocalHints = {
         "menuitemcheckbox",
         "menuitemradio",
         "radio",
+        "option",
+        "switch",
         "textbox",
       ];
       if (role != null && clickableRoles.includes(role.toLowerCase())) {
         isClickable = true;
+        isAtomicControl = true;
       } else {
         const contentEditable = element.getAttribute("contentEditable");
         if (
@@ -1373,6 +1386,7 @@ const LocalHints = {
             : [ruleSplit[0], ...ruleSplit[1].trim().split("."), "_"];
           if (!isClickable) {
             isClickable = (eventType === "click") && (namespace !== "none") && (actionName !== "_");
+            if (isClickable) hasOwnInlineOrFrameworkAction = true;
           }
         }
       }
@@ -1382,18 +1396,34 @@ const LocalHints = {
     switch (tagName) {
       case "a":
         isClickable = true;
+        isAtomicControl = true;
         break;
       case "textarea":
-        isClickable ||= !element.disabled && !element.readOnly;
+        if (!element.disabled && !element.readOnly) {
+          isClickable = true;
+          isAtomicControl = true;
+        }
         break;
       case "input":
-        isClickable ||= !((element.getAttribute("type")?.toLowerCase() == "hidden") ||
-          element.disabled ||
-          (element.readOnly && DomUtils.isSelectable(element)));
+        if (
+          !((element.getAttribute("type")?.toLowerCase() == "hidden") ||
+            element.disabled ||
+            (element.readOnly && DomUtils.isSelectable(element)))
+        ) {
+          isClickable = true;
+          isAtomicControl = true;
+        }
         break;
       case "button":
       case "select":
-        isClickable ||= !element.disabled;
+        if (!element.disabled) {
+          isClickable = true;
+          isAtomicControl = true;
+        }
+        break;
+      case "summary":
+        isClickable = true;
+        isAtomicControl = true;
         break;
       case "object":
       case "embed":
@@ -1448,6 +1478,7 @@ const LocalHints = {
       if (className?.includes("button") || className?.includes("btn")) {
         isClickable = true;
         possibleFalsePositive = true;
+        weakClassHint = true;
       }
     }
 
@@ -1475,6 +1506,13 @@ const LocalHints = {
       ) {
         return [];
       }
+      const isFormSubmitOrReset = tagName === "button" &&
+        element.form != null &&
+        ["submit", "reset"].includes((element.getAttribute("type") || "submit").toLowerCase());
+      const decorativeButtonInLink = tagName === "button" &&
+        !hasOwnInlineOrFrameworkAction &&
+        !isFormSubmitOrReset &&
+        !clickEvidence.hasDirectBinding(element);
       // An image map has multiple clickable areas, and so can represent multiple LocalHints.
       if (imageMapAreas.length > 0) {
         const mapHints = imageMapAreas.map((areaAndRect) => {
@@ -1485,6 +1523,9 @@ const LocalHints = {
             rect: areaAndRect.rect,
             secondClassCitizen: onlyHasTabIndex,
             possibleFalsePositive,
+            isAtomicControl,
+            weakClassHint,
+            decorativeButtonInLink,
             reason,
           });
         });
@@ -1497,6 +1538,9 @@ const LocalHints = {
             rect: clientRect,
             secondClassCitizen: onlyHasTabIndex,
             possibleFalsePositive,
+            isAtomicControl,
+            weakClassHint,
+            decorativeButtonInLink,
             reason,
           });
           hints.push(hint);
@@ -1643,10 +1687,34 @@ const LocalHints = {
       return false;
     });
 
+    const atomicHintElements = new Map();
+    for (const hint of visibleHints) {
+      if (hint.isAtomicControl) {
+        atomicHintElements.set(hint.element, hint);
+      }
+    }
+
+    const atomicFilteredHints = visibleHints.filter((hint) => {
+      if (!hint.weakClassHint && !hint.decorativeButtonInLink) return true;
+      let ancestor = hint.element.assignedSlot ??
+        hint.element.parentElement ??
+        hint.element.getRootNode()?.host;
+      while (ancestor) {
+        if (atomicHintElements.has(ancestor)) {
+          if (hint.weakClassHint) return false;
+          if (hint.decorativeButtonInLink && ancestor.localName === "a") return false;
+        }
+        ancestor = ancestor.assignedSlot ??
+          ancestor.parentElement ??
+          ancestor.getRootNode()?.host;
+      }
+      return true;
+    });
+
     // A delegation container can be many levels above the actual controls. Visit surviving
     // descendants first and mark each ancestor once, irrespective of nesting depth or siblings.
     const hintedAncestors = new Set();
-    const nonOverlappingHints = visibleHints.filter((hint) => {
+    const nonOverlappingHints = atomicFilteredHints.filter((hint) => {
       if (hint.possibleFalsePositive && hintedAncestors.has(hint.element)) return false;
       let ancestor = hint.element.parentElement ?? hint.element.getRootNode().host;
       while (ancestor && !hintedAncestors.has(ancestor)) {

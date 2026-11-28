@@ -202,6 +202,16 @@ context("Script-bound link hints", () => {
       captureOnly.__reactProps$abc = { onClickCapture: noop, onPointerDown: noop };
       idlBtn.onclick = noop;
 
+      const focusTab = doc.createElement("div");
+      focusTab.setAttribute("tabindex", "0");
+      focusTab.__reactProps$abc = { onFocus: noop };
+      const pointerTab = doc.createElement("div");
+      pointerTab.setAttribute("tabindex", "0");
+      pointerTab.__reactProps$abc = { onPointerDown: noop };
+      const focusButton = doc.createElement("button");
+      focusButton.__reactProps$abc = { onFocus: noop };
+      doc.getElementById("root").append(focusTab, pointerTab, focusButton);
+
       assert.isFalse(hasHint(disabledBtn));
       assert.isFalse(hasHint(notAllowedBtn));
       assert.isFalse(hasHint(notAllowedRole));
@@ -213,9 +223,13 @@ context("Script-bound link hints", () => {
       assert.isFalse(hasHint(inertOverlay));
       assert.isFalse(hasHint(captureOnly));
       assert.isTrue(hasHint(idlBtn));
+      assert.isTrue(hasHint(focusTab));
+      assert.isTrue(hasHint(pointerTab));
+      assert.isTrue(hasHint(focusButton));
 
       // Transient markers must be cleaned up immediately after each scan.
       assert.isFalse(like.hasAttribute("data-vimium-prop-click"));
+      assert.isFalse(focusButton.hasAttribute("data-vimium-prop-click"));
       assert.isFalse(disabledBtn.hasAttribute("data-vimium-prop-disabled"));
       assert.isFalse(doc.documentElement.hasAttribute("data-vimium-prop-click-root"));
 
