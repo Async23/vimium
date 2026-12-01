@@ -1,30 +1,27 @@
 # Vimium Async
 
-Vimium Async 是一个面向 Chrome 的 Vimium
-分支。你可以用键盘选定要滚动的侧栏或正文，也可以用提示字符操作网页脚本绑定的按钮和标签页。[上游 Vimium](https://github.com/philc/vimium)
+**English** · [简体中文](README_CN.md)
 
-## 安装到 Chrome
+Vimium Async is a Chrome-focused fork of [Vimium](https://github.com/philc/vimium) tailored for modern single-page apps: pick independent scrollable panes (such as a sidebar TOC alongside article text) from the keyboard, and trigger `f` link hints on controls bound via frontend framework handlers or parent event delegation.
 
-1. 下载扩展包，解压到准备长期保留的文件夹。[下载 Chrome 扩展包](https://github.com/Async23/vimium/releases/latest/download/vimium-async-chrome.zip)
-2. 打开 `chrome://extensions`，开启「开发者模式」，点击「加载已解压的扩展程序」。
-3. 选择包含 `manifest.json` 的文件夹。如果已启用原版
-   Vimium，请停用原版，避免两个扩展同时响应快捷键。
+## Install in Chrome
 
-更新时，用新版文件替换原目录中的扩展文件，然后在扩展管理页点击 Vimium Async
-的「重新加载」。如果先前打开的网页有控件缺少提示，刷新该页即可重新识别。
+1. Download the packaged release archive and extract it to a permanent local folder: [Download Chrome Extension ZIP](https://github.com/Async23/vimium/releases/latest/download/vimium-async-chrome.zip).
+2. Open `chrome://extensions`, enable **Developer mode**, and click **Load unpacked**.
+3. Select the extracted folder containing `manifest.json`. If upstream Vimium is already enabled, disable it first so both extensions do not intercept the same keybindings.
 
-## 两个常用操作
+To upgrade an existing installation, overwrite the files in the same folder with the new release and click **Reload** on the **Vimium Async** card at `chrome://extensions` (reload previously open tabs if hints were not yet initialized).
 
-- **选择滚动区域**。在左侧有目录、右侧有正文的页面，依次按
-  `;`、`f`、`s`，再输入目录上的提示字符。`j` 和 `k` 就能上下滚动目录。再次按 `;fs` 可以改选正文。
-- **用键盘点击控件**。按 `f`
-  显示提示，再输入目标上的字符。例如，在小红书个人主页，可以这样切换「笔记」「收藏」「点赞」。扩展在页面内识别点击监听器与框架点击绑定，并用鼠标指针样式判断由父元素统一处理点击的区域。
+## Key Enhancements
 
-按 `?` 可以查看当前快捷键。[Vimium 命令参考](https://vimium.github.io/commands/)
+- **Target independent scrollable panes (`;fs`)**: On split-scroll layouts (e.g. a scrollable left sidebar + main document pane), press `;`, `f`, `s` and type the hint label shown on the target pane so `j` / `k` scrolls that container directly. Press `;fs` again anytime to switch scroll targets.
+- **Framework-aware `f` link hints & synthetic focus**: Detects page-world `onclick` attributes alongside React `onClick` / `onFocus` / `onPointerDown` / `onMouseDown` handlers and cursor-pointer delegation, deduplicates composite buttons, and dispatches center-coordinate `PointerEvent` + trusted focus sequences so modern tabs and headless UI widgets activate reliably.
+- **Compositor-smooth feed scrolling**: Uses compositor-driven smooth scrolling with cumulative tap distance and instant key-up braking on heavy masonry feeds.
 
-## 开发与反馈
+Press `?` on any page to view active keybindings. See also the upstream [Vimium Command Reference](https://vimium.github.io/commands/).
 
-[从源码安装、测试和打包](CONTRIBUTING.md) · [反馈问题](https://github.com/Async23/vimium/issues) ·
-[版本说明](https://github.com/Async23/vimium/releases)
+## Development & Links
 
-本项目沿用 Vimium 的 MIT 许可证。[许可证全文](MIT-LICENSE.txt) · [上游作者与贡献者](CREDITS)
+[Build, test, and package from source](CONTRIBUTING.md) · [Issue Tracker](https://github.com/Async23/vimium/issues) · [Releases](https://github.com/Async23/vimium/releases)
+
+Licensed under Vimium's MIT License: [MIT-LICENSE.txt](MIT-LICENSE.txt) · [Upstream Authors & Contributors](CREDITS)
