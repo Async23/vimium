@@ -182,6 +182,39 @@ context("False positives in link-hint", () => {
     assert.equal(["card"], hints.map((hint) => hint.element.id));
   });
 
+  should("hint the rounded action above a listener layer with the same bounds", () => {
+    const host = document.getElementById("test-div").appendChild(document.createElement("div"));
+    const shadow = host.attachShadow({ mode: "open" });
+    shadow.innerHTML = [
+      '<div style="position:relative; width:160.25px; height:80px">',
+      '  <div id="open" role="button" tabindex="0" style="position:absolute; inset:0; border-radius:12px; overflow:hidden">',
+      '    <span style="display:block; height:100%">Open</span>',
+      "  </div>",
+      '  <div id="content" data-vimium-click style="height:100%">Area</div>',
+      "</div>",
+    ].join("");
+    const action = shadow.getElementById("open");
+    const content = shadow.getElementById("content");
+    const cardHints = () =>
+      LocalHints.getLocalHints(false).filter((hint) => hint.element.getRootNode() === shadow);
+    const clicks = [];
+    action.addEventListener("click", () => clicks.push("open"));
+    content.addEventListener("click", () => clicks.push("content"));
+
+    const hints = cardHints();
+    assert.equal(["open"], hints.map((hint) => hint.element.id));
+    DomUtils.simulateClick(hints[0].element);
+    assert.equal(["open"], clicks);
+
+    // Layout can leave less than a CSS pixel of the backing layer beyond the control's edge.
+    content.style.height = "80.75px";
+    assert.equal(["open"], cardHints().map((hint) => hint.element.id));
+
+    // Expose the left side of the listener layer without changing either bounding rectangle.
+    action.style.clipPath = "inset(0 0 0 35%)";
+    assert.equal(["open", "content"], cardHints().map((hint) => hint.element.id));
+  });
+
   should(
     "suppress decorative class-matched children inside atomic buttons while keeping btn-icon under delegates",
     () => {

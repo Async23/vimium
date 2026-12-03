@@ -1644,69 +1644,66 @@ const LocalHints = {
     // Traverse the DOM from descendants to ancestors, so later elements show above earlier elements.
     localHints = localHints.reverse();
 
-    // Filter out covered hints and second-class citizens before deduplicating ancestors, so an
-    // occluded child hint cannot suppress a still-visible clickable ancestor.
-    // document.elementFromPoint will find an element at a x,y location.
-    // Node.contain checks to see if an element contains another. note: someNode.contains(someNode)
-    // === true. If we do not find our element as a descendant of any element we find, assume it's
-    // completely covered.
-    const visibleHints = localHints.filter((hint) => {
+    const composedParent = (element) =>
+      element.assignedSlot ?? element.parentElement ?? element.getRootNode().host;
+    const sharePixelBounds = (a, b) =>
+      ["left", "right", "top", "bottom"].every((side) => Math.abs(a[side] - b[side]) < 1);
+    const atomicHintElements = new Map();
+    const isVisible = (hint) => {
       if (hint.secondClassCitizen) return false;
       const rect = hint.rect;
-
-      // Check middle of element first, as this is perhaps most likely to return true.
-      const elementFromMiddlePoint = LocalHints.getElementFromPoint(
-        rect.left + (rect.width * 0.5),
-        rect.top + (rect.height * 0.5),
-      );
-      const hasIntersection = elementFromMiddlePoint &&
-        (hint.element.contains(elementFromMiddlePoint) ||
-          elementFromMiddlePoint.contains(hint.element));
-      if (hasIntersection) return true;
+      const intersects = (hit) => hit && (hint.element.contains(hit) || hit.contains(hint.element));
+      const hitAt = (x, y) => intersects(LocalHints.getElementFromPoint(x, y));
+      const centerX = rect.left + rect.width / 2;
+      const centerY = rect.top + rect.height / 2;
+      const centerHit = LocalHints.getElementFromPoint(centerX, centerY);
+      if (intersects(centerHit)) return true;
 
       // Handle image maps
-      if (hint.element.localName == "area" && elementFromMiddlePoint == hint.image) {
+      if (hint.element.localName == "area" && centerHit == hint.image) {
         return true;
       }
 
-      // If not in middle, try corners.
-      // Adjusting the rect by 0.1 towards the upper left, which empirically fixes some cases where
-      // another element would've been found instead. NOTE(philc): This isn't well explained.
-      // Originated in #2251.
-      const verticalCoords = [rect.top + 0.1, rect.bottom - 0.1];
-      const horizontalCoords = [rect.left + 0.1, rect.right - 0.1];
-
-      for (const verticalCoord of verticalCoords) {
-        for (const horizontalCoord of horizontalCoords) {
-          const elementFromPoint = LocalHints.getElementFromPoint(horizontalCoord, verticalCoord);
-          const hasIntersection = elementFromPoint &&
-            (hint.element.contains(elementFromPoint) || elementFromPoint.contains(hint.element));
-          if (hasIntersection) return true;
+      if (hint.possibleFalsePositive && !hint.isAtomicControl) {
+        for (let hit = centerHit; hit; hit = composedParent(hit)) {
+          const control = atomicHintElements.get(hit);
+          if (control && sharePixelBounds(rect, control.rect)) {
+            // A rounded control exposes the layer behind it at its corners. For a listener
+            // sharing its bounds, probe the sides a full CSS pixel inside both layers to
+            // distinguish an independently hittable region from fractional layout edges.
+            const overlap = Rect.intersect(rect, control.rect);
+            return hitAt(overlap.left + 1, centerY) || hitAt(overlap.right - 1, centerY) ||
+              hitAt(centerX, overlap.top + 1) || hitAt(centerX, overlap.bottom - 1);
+          }
         }
       }
-      return false;
-    });
+      // Sample just inside the bounds so rounding doesn't select a neighboring element (#2251).
+      const verticalCoords = [rect.top + 0.1, rect.bottom - 0.1];
+      const horizontalCoords = [rect.left + 0.1, rect.right - 0.1];
+      return verticalCoords.some((y) => horizontalCoords.some((x) => hitAt(x, y)));
+    };
 
-    const atomicHintElements = new Map();
-    for (const hint of visibleHints) {
-      if (hint.isAtomicControl) {
-        atomicHintElements.set(hint.element, hint);
-      }
-    }
+    // Index visible semantic controls first so hit testing a script-bound layer is independent
+    // of which sibling occurs first in the DOM. Preserve DOM order for hint assignment.
+    localHints = localHints.filter((hint) => {
+      if (!hint.isAtomicControl) return true;
+      if (!isVisible(hint)) return false;
+      atomicHintElements.set(hint.element, hint);
+      return true;
+    });
+    const visibleHints = localHints.filter((hint) => hint.isAtomicControl || isVisible(hint));
 
     const atomicFilteredHints = visibleHints.filter((hint) => {
       if (!hint.weakClassHint && !hint.decorativeButtonInLink) return true;
-      let ancestor = hint.element.assignedSlot ??
-        hint.element.parentElement ??
-        hint.element.getRootNode()?.host;
-      while (ancestor) {
+      for (
+        let ancestor = composedParent(hint.element);
+        ancestor;
+        ancestor = composedParent(ancestor)
+      ) {
         if (atomicHintElements.has(ancestor)) {
           if (hint.weakClassHint) return false;
           if (hint.decorativeButtonInLink && ancestor.localName === "a") return false;
         }
-        ancestor = ancestor.assignedSlot ??
-          ancestor.parentElement ??
-          ancestor.getRootNode()?.host;
       }
       return true;
     });
