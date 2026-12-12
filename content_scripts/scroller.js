@@ -10,6 +10,8 @@ let activatedElement = null;
 const getScrollingElement = () =>
   getSpecialScrollingElement() || document.scrollingElement || document.body;
 
+const nativeSmoothScrollHostPattern = /(^|\.)pinterest\.(?:com|[a-z]{2}|(?:co|com)\.[a-z]{2})$/i;
+
 const usesNativeSmoothScroll = () => Boolean(Settings.get("smoothScroll"));
 
 const HOLD_CRUISE_DELAY_SHORT_MS = 110;
@@ -355,6 +357,7 @@ const NativeSmoothScroller = {
   STALE_SCROLLEND_GRACE_MS: 80,
   active: null,
   brakeToken: 0,
+  brakeElement: null,
   probePendingTarget: null,
   scrollEndBinding: null,
   interruptListenersInstalled: false,
@@ -594,7 +597,25 @@ const NativeSmoothScroller = {
     this.active = null;
     this.probePendingTarget = null;
     this.brakeToken += 1;
+    this.brakeElement = null;
     this.detachListeners();
+  },
+
+  cancel(element = null) {
+    if (this.brakeElement && (!element || this.brakeElement === element)) {
+      this.brakeToken += 1;
+      this.brakeElement = null;
+    }
+    if (!this.active) return;
+    if (element && this.active.element !== element) return;
+    const { element: activeElement, axes, snapAxis } = this.active;
+    const cancelOpts = { behavior: "instant" };
+    if (axes.x || snapAxis === "x") cancelOpts.left = activeElement.scrollLeft;
+    if (axes.y || snapAxis === "y") cancelOpts.top = activeElement.scrollTop;
+    this.reset();
+    if (typeof activeElement.scrollTo === "function") {
+      activeElement.scrollTo(cancelOpts);
+    }
   },
 
   brake() {
@@ -607,12 +628,14 @@ const NativeSmoothScroller = {
     this.probePendingTarget = null;
     this.detachListeners();
     const token = ++this.brakeToken;
+    this.brakeElement = element;
     if (typeof element.scrollTo === "function") {
       element.scrollTo(brakeOpts);
     }
     checkVisibility(element);
     requestAnimationFrame(() => {
       if (this.brakeToken !== token || this.active) return;
+      this.brakeElement = null;
       if (typeof element.scrollTo === "function") {
         element.scrollTo(brakeOpts);
       }
@@ -648,6 +671,18 @@ const NativeSmoothScroller = {
       return true;
     }
     return this.active.snapAxis != null && (now - this.active.snapIssuedAt) < this.ACTIVE_WINDOW_MS;
+  },
+
+  hasActiveOrthogonalAxis(element, direction, now = performance.now()) {
+    const otherDirection = direction === "x" ? "y" : "x";
+    if (this.isAxisActive(element, otherDirection, now)) {
+      return true;
+    }
+    return Boolean(
+      this.active && this.active.element === element &&
+        this.active.snapAxis === otherDirection &&
+        (now - this.active.snapIssuedAt) < this.ACTIVE_WINDOW_MS,
+    );
   },
 
   getQueuedFreeTarget(element, direction, now = performance.now()) {
@@ -747,6 +782,7 @@ const NativeSmoothScroller = {
           const nextBounds = getScrollBounds(element, next.direction);
           const nextTarget = Math.max(nextBounds.min, Math.min(nextBounds.max, next.freeTarget));
           this.brakeToken += 1;
+          this.brakeElement = null;
           if (Math.abs(nextTarget - nextCur) > 0.5) {
             this.active = {
               element,
@@ -797,6 +833,7 @@ const NativeSmoothScroller = {
         });
       }
       this.brakeToken += 1;
+      this.brakeElement = null;
       this.active = {
         element,
         axes: { x: null, y: null },
@@ -868,6 +905,7 @@ const NativeSmoothScroller = {
       : null;
 
     this.brakeToken += 1;
+    this.brakeElement = null;
     this.active = {
       element,
       axes: {
@@ -896,27 +934,56 @@ const NativeSmoothScroller = {
   },
 };
 
+const shouldUseNativeSmoothScroll = function (
+  element,
+  direction,
+  continuous,
+  { isAbsolute = false, isPageScroll = false } = {},
+) {
+  if (!usesNativeSmoothScroll()) return false;
+  if (Scroller.isNativeSmoothScrollHost()) return true;
+  if (isAbsolute || isPageScroll || !continuous) return true;
+  if (hasScrollSnapOnAxis(element, direction)) return true;
+  if (NativeSmoothScroller.hasActiveOrthogonalAxis(element, direction)) return true;
+  return false;
+};
+
 // How scrolling is handled by CoreScroller.
 //   - For jump scrolling, the entire scroll happens immediately.
-//   - For smooth scrolling with discrete key taps (d/u/j/k/h/l/gg/G), we delegate to the browser's
-//     compositor via NativeSmoothScroller (`scrollTo({ behavior: "smooth" })`), accumulating target
-//     coordinates across rapid taps so main-thread stalls never freeze or teleport the viewport.
-//   - For held keys (continuous scrolling), once a key remains down past the initial smooth tap
-//     window (or OS auto-repeat arrives earlier), we hand off seamlessly to a time-normalized,
-//     clamped-elapsed rAF cruise so there is neither an OS key-repeat pause nor repeated compositor
-//     curve resets, chaining cleanly onto parent scrollers at inner boundaries and stopping
+//   - For page/large-jump scrolls (d/u/full-page), absolute jumps (gg/G/zH/zL), non-continuous
+//     scrolls (scrollIntoView), CSS scroll-snap containers, active orthogonal native scrolls on the
+//     same element, and known heavy-jank hosts (Pinterest), we delegate to the browser's compositor
+//     via NativeSmoothScroller (`scrollTo({ behavior: "smooth" })`), handing off held keys to rAF
+//     cruise after the initial smooth tap window.
+//   - For normal continuous small-step scrolls (j/k/h/l) on generic non-snap containers, we run a
+//     single-engine time-normalized, clamped-elapsed rAF cruise directly from millisecond 0 so taps
+//     finish exact step distance, rapid taps accumulate cleanly, and holds ramp monotonically with
+//     zero two-stage velocity valley, chaining cleanly onto parent scrollers and stopping
 //     immediately on keyup/blur.
 
 // CoreScroller contains the core function (scroll) and logic for relative scrolls. All scrolls are
 // ultimately translated to relative scrolls. CoreScroller is not exported.
 const CoreScroller = {
+  resetEpoch: 0,
+  elementTakeoverEpochs: new WeakMap(),
+
   init() {
     this.time = 0;
+    this.resetEpoch += 1;
+    this.elementTakeoverEpochs = new WeakMap();
     this.lastEvent = this.keyDownKey = null;
     this.pendingHold = null;
     this.cruising = null;
     this.holdCancelListener = null;
     this.installCancelEventListener();
+  },
+
+  getElementEpoch(element) {
+    return this.elementTakeoverEpochs.get(element) || 0;
+  },
+
+  invalidateElementCruises(element) {
+    this.elementTakeoverEpochs.set(element, this.getElementEpoch(element) + 1);
   },
 
   cancelPendingHold() {
@@ -932,8 +999,12 @@ const CoreScroller = {
   stopActiveCruise() {
     let braked = false;
     if (this.cruising != null) {
+      const cruisingElement = this.cruising.element;
       this.cruising = null;
-      if (NativeSmoothScroller.active) {
+      if (
+        NativeSmoothScroller.active &&
+        NativeSmoothScroller.active.element === cruisingElement
+      ) {
         NativeSmoothScroller.brake();
         braked = true;
       }
@@ -980,6 +1051,7 @@ const CoreScroller = {
     this.keyDownKey = null;
     this.lastEvent = null;
     this.time += 1;
+    this.resetEpoch += 1;
   },
 
   // This installs listeners for events which should cancel smooth scrolling.
@@ -1070,6 +1142,8 @@ const CoreScroller = {
     const absAmount = Math.abs(amount);
     const duration = Math.max(100, 20 * Math.log(absAmount));
 
+    const startResetEpoch = this.resetEpoch;
+    let elementEpoch = this.getElementEpoch(element);
     let totalDelta = 0;
     let totalElapsed = finishTapDistance ? 0.0 : 75.0;
     let calibration = (!finishTapDistance && absAmount > this.calibrationBoundary)
@@ -1092,7 +1166,13 @@ const CoreScroller = {
     };
 
     const animate = (timestamp) => {
-      if (!finishTapDistance && !myKeyIsStillDown()) {
+      if (
+        this.resetEpoch !== startResetEpoch ||
+        this.getElementEpoch(element) !== elementEpoch
+      ) {
+        return finish();
+      }
+      if (!myKeyIsStillDown() && (!finishTapDistance || totalDelta >= absAmount)) {
         return finish();
       }
       if (previousTimestamp == null) {
@@ -1131,8 +1211,8 @@ const CoreScroller = {
         step = Math.max(0, Math.min(step, absAmount - totalDelta));
       }
 
-      if (step < 1) {
-        if (finishTapDistance && !myKeyIsStillDown() && (absAmount - totalDelta) < 1) {
+      if (step < unit) {
+        if (finishTapDistance && !myKeyIsStillDown() && (absAmount - totalDelta) < unit) {
           const rem = absAmount - totalDelta;
           if (rem > 0) performScroll(element, direction, sign * rem);
           return finish();
@@ -1141,7 +1221,9 @@ const CoreScroller = {
       }
       pending -= step;
 
-      NativeSmoothScroller.reset();
+      if (NativeSmoothScroller.active && NativeSmoothScroller.active.element === element) {
+        NativeSmoothScroller.reset();
+      }
       if (performScroll(element, direction, sign * step)) {
         totalDelta += step;
         if (finishTapDistance && !myKeyIsStillDown() && totalDelta >= absAmount) {
@@ -1151,16 +1233,17 @@ const CoreScroller = {
       }
       if (myKeyIsStillDown()) {
         const nextElement = findScrollableElement(element, direction, amount, 1);
-        if (
-          canChainScroll(element, nextElement, direction) &&
-          performScroll(nextElement, direction, sign * step)
-        ) {
-          element = nextElement;
-          if (this.cruising && this.cruising.activationTime === activationTime) {
-            this.cruising.element = nextElement;
+        if (canChainScroll(element, nextElement, direction)) {
+          NativeSmoothScroller.cancel(nextElement);
+          if (performScroll(nextElement, direction, sign * step)) {
+            element = nextElement;
+            elementEpoch = this.getElementEpoch(nextElement);
+            if (this.cruising && this.cruising.activationTime === activationTime) {
+              this.cruising.element = nextElement;
+            }
+            totalDelta += step;
+            return requestAnimationFrame(animate);
           }
-          totalDelta += step;
-          return requestAnimationFrame(animate);
         }
       }
       return finish();
@@ -1170,14 +1253,26 @@ const CoreScroller = {
   },
 
   // Scroll element by a relative amount (a number) in some direction.
-  scroll(element, direction, amount, continuous, { isAbsolute = false } = {}) {
+  scroll(
+    element,
+    direction,
+    amount,
+    continuous,
+    { isAbsolute = false, isPageScroll = false } = {},
+  ) {
     if (continuous == null) continuous = true;
     if (!amount) {
+      if (isAbsolute) {
+        this.invalidateElementCruises(element);
+        NativeSmoothScroller.cancel(element);
+      }
       return;
     }
 
     if (!Settings.get("smoothScroll")) {
       // Jump scrolling.
+      this.invalidateElementCruises(element);
+      NativeSmoothScroller.cancel(element);
       performScroll(element, direction, amount);
       checkVisibility(element);
       return;
@@ -1188,9 +1283,11 @@ const CoreScroller = {
       return;
     }
 
-    if (usesNativeSmoothScroll()) {
+    if (shouldUseNativeSmoothScroll(element, direction, continuous, { isAbsolute, isPageScroll })) {
+      this.cancelPendingHold();
       const result = NativeSmoothScroller.scroll(element, direction, amount, { isAbsolute });
       if (result.handled) {
+        this.invalidateElementCruises(element);
         if (continuous && result.started && this.keyDownKey != null) {
           const activationTime = ++this.time;
           this.scheduleHoldCruise(element, direction, amount, activationTime);
@@ -1199,6 +1296,8 @@ const CoreScroller = {
       }
     }
 
+    this.cancelPendingHold();
+    NativeSmoothScroller.cancel(element);
     const activationTime = ++this.time;
     if (!continuous) {
       ++this.time;
@@ -1228,6 +1327,10 @@ const Scroller = {
     handlerStack.push(handler);
     CoreScroller.init();
     this.reset();
+  },
+
+  isNativeSmoothScrollHost(hostname = globalThis.location?.hostname || "") {
+    return nativeSmoothScrollHostPattern.test(hostname);
   },
 
   reset() {
@@ -1270,7 +1373,9 @@ const Scroller = {
       deactivateIfOffscreen(getScrollingElement());
       const element = findScrollableElement(activatedElement, direction, amount, factor);
       const elementAmount = factor * getDimension(element, direction, amount);
-      return CoreScroller.scroll(element, direction, elementAmount, continuous);
+      return CoreScroller.scroll(element, direction, elementAmount, continuous, {
+        isPageScroll: Utils.isString(amount),
+      });
     }
   },
 
